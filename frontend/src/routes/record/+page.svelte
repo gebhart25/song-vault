@@ -31,7 +31,8 @@
 	let songId = $state<number | null>(numberParam('song'));
 	let partId = $state<number | null>(numberParam('part'));
 	let mode = $state<Mode>(localStorage.getItem(MODE_KEY) === 'audio' ? 'audio' : 'video');
-	let facing = $state<'user' | 'environment'>('environment');
+	/** The front camera: a take is usually you playing to the phone */
+	let facing = $state<'user' | 'environment'>('user');
 	let phase = $state<Phase>('starting');
 	let problem = $state('');
 	let attempt = $state(0);
@@ -39,6 +40,28 @@
 	let level = $state(0);
 	let take = $state<{ url: string; type: string; startedAt: Date; seconds: number } | null>(null);
 	let savedTo = $state('');
+	/** The last saved take's upload. With the phone on its side the uploads panel is hidden
+	 * here (it would cover the record button), so its progress shows by the button instead. */
+	let savedKey = $state<number | null>(null);
+	const savedUpload = $derived(uploads.items.find((i) => i.key === savedKey) ?? null);
+	const uploadState = $derived.by(() => {
+		const item = savedUpload;
+		if (!item) return '';
+		switch (item.status) {
+			case 'queued':
+				return 'Waiting to upload';
+			case 'uploading':
+				return `Uploading · ${item.size ? Math.floor((item.sent / item.size) * 100) : 0}%`;
+			case 'verifying':
+				return 'Checking the upload…';
+			case 'done':
+				return 'Stored on the server ✓';
+			case 'duplicate':
+				return 'Already in Song Vault ✓';
+			case 'error':
+				return `Upload failed: ${item.error}`;
+		}
+	});
 	/** Count 5 seconds before recording starts, to get your hands in place (off unless turned on; remembered on the device) */
 	let countIn = $state(localStorage.getItem(COUNTDOWN_KEY) === '1');
 	let countLeft = $state(0);
@@ -144,12 +167,66 @@
 		};
 	});
 
-	/** Shows the camera in the preview box. */
-	function showStream(video: HTMLVideoElement, stream: MediaStream | null) {
-		video.srcObject = stream;
+	/** Shows the camera in the preview box and keeps the picture moving. On some phones the
+	 * preview stops on one frame while the camera, and so the recording, carries on. If no new
+	 * frame has been shown for a moment, the camera is handed to the preview box again. */
+	function preview(video: HTMLVideoElement, stream: MediaStream | null) {
+		let source = stream;
+		let lastFrame = performance.now();
+		let frameHandle = 0;
+		let onScreen = true;
+		const watch = 'requestVideoFrameCallback' in video;
+
+		function onFrame() {
+			lastFrame = performance.now();
+			frameHandle = video.requestVideoFrameCallback(onFrame);
+		}
+
+		function attach() {
+			if (frameHandle) video.cancelVideoFrameCallback(frameHandle);
+			frameHandle = 0;
+			video.muted = true;
+			// The picture only: the sound goes to the recorder and the meter, never the speaker.
+			video.srcObject = source ? new MediaStream(source.getVideoTracks()) : null;
+			lastFrame = performance.now();
+			if (!source) return;
+			if (watch) frameHandle = video.requestVideoFrameCallback(onFrame);
+			video.play().catch(() => {});
+		}
+
+		// No frames are shown while the box is scrolled out of sight; that's not a stall.
+		const seen = new IntersectionObserver(([entry]) => {
+			onScreen = entry.isIntersecting;
+			lastFrame = performance.now();
+		});
+		seen.observe(video);
+
+		const timer = setInterval(() => {
+			const track = source?.getVideoTracks()[0];
+			// Nothing to show, or the camera itself has paused (another app has it, the screen is off)
+			if (!track || track.readyState !== 'live' || track.muted || document.hidden || !onScreen) {
+				lastFrame = performance.now();
+				return;
+			}
+			if (video.paused) video.play().catch(() => {});
+			else if (watch && performance.now() - lastFrame > 1500) {
+				console.info('Song Vault: the camera preview stopped moving; restarting it');
+				attach();
+			}
+		}, 500);
+
+		attach();
 		return {
 			update(next: MediaStream | null) {
-				video.srcObject = next;
+				if (next === source) return;
+				source = next;
+				attach();
+			},
+			destroy() {
+				clearInterval(timer);
+				seen.disconnect();
+				if (frameHandle) video.cancelVideoFrameCallback(frameHandle);
+				video.srcObject = null;
 			}
 		};
 	}
@@ -295,6 +372,7 @@
 		});
 		const target = { projectId: songId, labelIds: partId ? [partId] : [], label: destination };
 		const [key] = uploads.add([file], target, trim ? () => openEditor(key) : undefined);
+		savedKey = key;
 		savedTo = destination;
 		trimPending = trim;
 		trimReady = null;
@@ -330,7 +408,7 @@
 	});
 </script>
 
-<div class="page">
+<div class="page" class:reviewing={phase === 'review'}>
 	<a href={backHref} class="back"><Icon name="arrow-left" size={18} /> {song?.name ?? 'Projects'}</a>
 	<h1>Record</h1>
 
@@ -385,16 +463,28 @@
 		</div>
 	</div>
 
-	{#if savedTo}
-		<p class="saved" role="status">
-			<Icon name="check" size={16} /> Saved. It's uploading to {savedTo}{#if trimPending}; the editor opens once it's up{/if}.
-			<a href={backHref}>Back to {song ? 'the song' : 'Projects'}</a>
-		</p>
-	{/if}
-	{#if trimReady}
-		<p class="saved" role="status">
-			<Icon name="scissors" size={16} /> Your earlier take is up. <a href="/clips/{trimReady}/edit">Trim &amp; split it</a>
-		</p>
+	{#if savedTo || trimReady}
+		<div class="notices">
+			{#if savedTo}
+				<p class="saved take" role="status">
+					<Icon name="check" size={16} /> Saved. It's uploading to {savedTo}{#if trimPending}; the editor opens once it's up{/if}.
+					<a href={backHref}>Back to {song ? 'the song' : 'Projects'}</a>
+				</p>
+				{#if savedUpload}
+					<p class="upload-state" class:failed={savedUpload.status === 'error'}>
+						<Icon name="upload" size={14} /> Saved. {uploadState}
+						{#if savedUpload.status === 'error'}
+							<button class="btn btn-sm" onclick={() => savedKey !== null && uploads.retry(savedKey)}>Retry</button>
+						{/if}
+					</p>
+				{/if}
+			{/if}
+			{#if trimReady}
+				<p class="saved" role="status">
+					<Icon name="scissors" size={16} /> Your earlier take is up. <a href="/clips/{trimReady}/edit">Trim &amp; split it</a>
+				</p>
+			{/if}
+		</div>
 	{/if}
 
 	<div class="stage" class:audio={mode === 'audio'}>
@@ -413,7 +503,7 @@
 			</div>
 		{:else}
 			{#if mode === 'video'}
-				<video class:mirror={facing === 'user'} use:showStream={live} autoplay muted playsinline></video>
+				<video class:mirror={facing === 'user'} use:preview={live} autoplay muted playsinline></video>
 			{:else}
 				<div class="mic-art" class:on={phase === 'recording'}><Icon name="mic" size={44} stroke={1.5} /></div>
 			{/if}
@@ -715,5 +805,152 @@
 		margin: 0.6rem 0 0;
 		text-align: center;
 		font-size: 0.88rem;
+	}
+	/* The saved take's upload, for the phone on its side (where the uploads panel is hidden) */
+	.upload-state {
+		display: none;
+	}
+
+	/* The phone on its side, to get both hands in the picture: the camera fills the height of
+	   the screen and everything else goes in a column on the right, like a camera app. The
+	   page covers the top bar, which would take a sixth of the height. */
+	@media (orientation: landscape) and (max-height: 540px) {
+		.page {
+			position: fixed;
+			inset: 0;
+			z-index: 30;
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) 13rem;
+			grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
+			column-gap: 0.75rem;
+			max-width: none;
+			margin: 0;
+			padding: max(0.5rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right))
+				max(0.5rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+			background: var(--bg);
+			overflow-y: auto;
+		}
+		h1 {
+			display: none;
+		}
+		.stage,
+		.stage.audio {
+			grid-column: 1;
+			grid-row: 1 / -1;
+			min-height: 0;
+		}
+		.stage video {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+			max-height: none;
+			object-fit: contain;
+		}
+		.back,
+		.target,
+		.modes,
+		.notices,
+		.controls,
+		.note {
+			grid-column: 2;
+			min-width: 0;
+		}
+		.back {
+			grid-row: 1;
+			margin-bottom: 0.45rem;
+			font-size: 0.85rem;
+		}
+		.target {
+			grid-row: 2;
+			grid-template-columns: 1fr;
+			gap: 0.35rem;
+		}
+		.target span {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip: rect(0 0 0 0);
+			white-space: nowrap;
+		}
+		.target .field {
+			width: 100%;
+			min-height: 36px;
+			padding: 0.3rem 2rem 0.3rem 0.6rem;
+			font-size: 0.9rem;
+		}
+		.modes {
+			grid-row: 3;
+			margin: 0.45rem 0 0;
+			gap: 0.35rem;
+		}
+		.reviewing .modes {
+			display: none;
+		}
+		.tabs {
+			display: flex;
+			width: 100%;
+		}
+		.tabs button {
+			flex: 1;
+			justify-content: center;
+			padding: 0.35rem 0.4rem;
+			font-size: 0.85rem;
+		}
+		.mode-tools {
+			width: 100%;
+			margin-left: 0;
+		}
+		.mode-tools .btn {
+			flex: 1;
+		}
+		.flip .lbl,
+		.count-toggle .lbl {
+			display: none;
+		}
+		.notices {
+			grid-row: 4;
+			margin-top: 0.45rem;
+		}
+		.saved {
+			margin: 0 0 0.3rem;
+			font-size: 0.8rem;
+		}
+		.saved.take {
+			display: none;
+		}
+		.upload-state {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 0.3rem;
+			margin: 0;
+			color: var(--text-muted);
+			font-size: 0.8rem;
+		}
+		.upload-state.failed {
+			color: var(--danger);
+		}
+		.controls {
+			grid-row: 5;
+			position: static;
+			flex-direction: column;
+			flex-wrap: nowrap;
+			justify-content: center;
+			align-items: stretch;
+			margin: 0;
+			padding: 0.5rem 0;
+			background: none;
+		}
+		.controls .shutter {
+			align-self: center;
+			flex-shrink: 0;
+		}
+		.note {
+			grid-row: 6;
+			margin: 0;
+			font-size: 0.8rem;
+		}
 	}
 </style>

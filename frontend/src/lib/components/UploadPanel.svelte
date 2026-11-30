@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import { fileSize } from '#lib/format.ts';
 	import { uploads, type UploadItem } from '#lib/uploads.svelte.ts';
 	import Icon from './Icon.svelte';
@@ -40,7 +41,12 @@
 </script>
 
 {#if uploads.items.length > 0}
-	<aside class="panel no-print" class:collapsed={!uploads.expanded} aria-label="Uploads">
+	<aside
+		class="panel no-print"
+		class:collapsed={!uploads.expanded}
+		class:on-record={page.url.pathname === '/record'}
+		aria-label="Uploads"
+	>
 		<header>
 			<button class="head" onclick={() => (uploads.expanded = !uploads.expanded)} aria-expanded={uploads.expanded}>
 				<span class="icon" class:spin={uploads.active}><Icon name="upload" size={18} /></span>
@@ -97,6 +103,13 @@
 		border: 1px solid var(--border);
 		box-shadow: 0 18px 50px rgb(0 0 0 / 0.5);
 		overflow: hidden;
+	}
+	/* Recording with the phone on its side: the panel would cover the record button, so the
+	   record page shows the take's upload next to the button instead. */
+	@media (orientation: landscape) and (max-height: 540px) {
+		.panel.on-record {
+			display: none;
+		}
 	}
 	header {
 		display: flex;
