@@ -26,6 +26,7 @@
 	import StrumPattern from '#lib/components/StrumPattern.svelte';
 	import SyllableGutter from '#lib/components/SyllableGutter.svelte';
 	import { wordAt } from '#lib/notebook-text.ts';
+	import { keepScreenOn } from '#lib/wake-lock.ts';
 	import type { LyricSection, Lyrics, Progression, ProjectDetail } from '#lib/types.ts';
 
 	// The lyrics page (spec 5.6): labeled sections of lyrics with chords placed
@@ -41,6 +42,8 @@
 	const COLUMNS_KEY = 'songvault.lyricsColumns';
 	const STRUMMING_KEY = 'songvault.lyricsStrumming';
 	const SCROLL_SPEED_KEY = 'songvault.scrollSpeed';
+	/** The Read view keeps the screen on until this long passes with no touch, scroll or key */
+	const SCREEN_ON_IDLE_MS = 10 * 60 * 1000;
 	/** Auto-scroll speeds in pixels per second at normal text size, slowest first */
 	const SCROLL_SPEEDS = [4, 6, 8, 11, 15, 20, 26, 34, 45, 60];
 	const SECTION_LABELS = ['Intro', 'Verse', 'Pre-Chorus', 'Chorus', 'Bridge', 'Outro'];
@@ -497,28 +500,11 @@
 		return () => cancelAnimationFrame(frame);
 	});
 
-	// Keep the screen on while playing along.
+	// Keep the screen on in the Read view while playing along, until 10 minutes go by with no
+	// touch, scroll or key press (auto-scroll counts); then the phone's own timeout applies.
 	$effect(() => {
-		if (!scrollBar || !('wakeLock' in navigator)) return;
-		let lock: WakeLockSentinel | undefined;
-		let stopped = false;
-		const acquire = () => {
-			if (document.visibilityState !== 'visible') return;
-			navigator.wakeLock
-				.request('screen')
-				.then((l) => {
-					if (stopped) l.release();
-					else lock = l;
-				})
-				.catch(() => {});
-		};
-		acquire();
-		document.addEventListener('visibilitychange', acquire);
-		return () => {
-			stopped = true;
-			lock?.release();
-			document.removeEventListener('visibilitychange', acquire);
-		};
+		if (mode !== 'read') return;
+		return keepScreenOn(SCREEN_ON_IDLE_MS);
 	});
 
 	const facts = $derived(
